@@ -30,20 +30,27 @@ def _seconds(step):
     return 0.0
 
 
-def _skipped(tl):
-    done = {s["id"] for s in tl["steps"]}
-    return [sid for sid in tl.get("step_ids", []) if sid not in done]
-
-
-def junit(tl, video="final.mp4"):
+def outcome(tl):
     steps = tl["steps"]
+    if any(s["status"] != "passed" for s in tl.get("cleanup", [])) or any(s["status"] == "error" for s in steps):
+        return "error"
+    if any(s["status"] != "passed" for s in steps):
+        return "failed"
+    if tl.get("stopped"):
+        return "partial"
+    return "passed" if len(steps) == tl.get("total_steps", len(steps)) else "error"
+
+
+def junit_suite(tl, video="final.mp4", run_error=None):
+    steps = tl["steps"]
+    cleanup = [c for c in tl.get("cleanup", []) if c["status"] != "passed"]
     failed = sum(s["status"] == "failed" for s in steps)
-    errors = sum(s["status"] == "error" for s in steps)
+    errors = sum(s["status"] == "error" for s in steps) + len(cleanup) + bool(run_error)
     skipped = max(0, tl.get("total_steps", len(steps)) - len(steps))
     suite = ET.Element(
         "testsuite",
         name=tl["scenario"],
-        tests=str(len(steps) + skipped),
+        tests=str(len(steps) + skipped + len(cleanup) + bool(run_error)),
         failures=str(failed),
         errors=str(errors),
         skipped=str(skipped),
@@ -51,7 +58,7 @@ def junit(tl, video="final.mp4"):
         timestamp=tl.get("created", "").replace(" ", "T"),
     )
     props = ET.SubElement(suite, "properties")
-    for k, v in (("driver", tl.get("driver", "")), ("mode", tl.get("mode", "")), ("video", video)):
+    for k, v in (("driver", tl.get("driver", "")), ("mode", tl.get("mode", "")), ("video", video or "")):
         ET.SubElement(props, "property", name=k, value=str(v))
     for s in steps:
         case = ET.SubElement(
@@ -63,21 +70,33 @@ def junit(tl, video="final.mp4"):
         elif s["status"] == "error":
             ET.SubElement(case, "error", message=s.get("error", "error")).text = "\n".join(bad)
         out = [f"tab: {tl['tabs'][s['tab']]['label']}"]
-        if s.get("final_start") is not None:
+        if video and s.get("final_start") is not None:
             out.append(f"video: {video} at {s['final_start']:.1f}s")
         if s.get("screenshot"):
             out.append(f"screenshot: {s['screenshot']}")
         ET.SubElement(case, "system-out").text = "\n".join(out)
     for i in range(skipped):
         case = ET.SubElement(suite, "testcase", classname=tl["scenario"], name=f"not run #{i + 1}", time="0")
-        ET.SubElement(case, "skipped", message="stopped after an earlier failing step")
+        ET.SubElement(case, "skipped", message=(tl.get("stopped") or {}).get("reason", "step was not reached"))
+    for c in cleanup:
+        case = ET.SubElement(suite, "testcase", classname=tl["scenario"], name=f"cleanup {c['id']}", time="0")
+        bad = _failures(c)
+        ET.SubElement(case, "error", message=bad[0] if bad else "cleanup failed").text = "\n".join(bad)
+    if run_error:
+        case = ET.SubElement(suite, "testcase", classname=tl["scenario"], name="run", time="0")
+        ET.SubElement(case, "error", message=run_error)
+    return suite
+
+
+def junit(tl, video="final.mp4"):
+    suite = junit_suite(tl, video)
     ET.indent(suite)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(suite, encoding="unicode") + "\n"
 
 
 def xray(tl, rec_dir, test_key=None, project_key=None, report="report.html"):
     """Xray JSON (Jira Server/Cloud "Import Execution Results"): one test, one Xray step per scenario step."""
-    status = "PASSED" if all(s["status"] == "passed" for s in tl["steps"]) else "FAILED"
+    status = "PASSED" if outcome(tl) == "passed" else "FAILED"
     created = tl.get("created") or time.strftime("%Y-%m-%d %H:%M:%S")
     test = {
         "status": status,

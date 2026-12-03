@@ -48,6 +48,15 @@ def test_other_key_is_rejected_and_bundled_key_only_noted(tmp_path):
     assert problems == [] and any("--pubkey" in n for n in notes)
 
 
+def test_resigning_clears_timestamp_for_the_previous_manifest(tmp_path):
+    d, key = evidence(tmp_path), keypair(tmp_path / "k")
+    old_timestamp = d / sign.TSR
+    old_timestamp.touch()
+    sign.sign(d, key)
+    assert not old_timestamp.exists()
+    assert sign.verify_signature(d, pubkey=str(key) + ".pub")[0] == []
+
+
 def test_unsigned_folder_fails_only_when_a_key_is_required(tmp_path):
     d = evidence(tmp_path)
     assert sign.verify_signature(d) == ([], [])

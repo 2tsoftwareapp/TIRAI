@@ -65,6 +65,31 @@ def test_record_from_step_skips_the_dry_run_and_keeps_the_step(monkeypatch):
     assert seen == [(True, "S3")]
 
 
+def test_record_failures_does_not_compose_previous_timeline_after_current_run_crashes(tmp_path, monkeypatch):
+    from tirai import compose
+
+    scenario_file = tmp_path / "scenario.yaml"
+    scenario_file.write_text(
+        "name: x\ntabs: { app: { url: 'http://a.test/' } }\n"
+        "steps: [{id: S1, tab: app, title: t, expect: [{visible: a}]}]\n"
+    )
+    directory = tmp_path / "record"
+    directory.mkdir()
+    old_recording(directory, ["passed"])
+
+    def crash(*args, **kwargs):
+        raise RuntimeError("recording driver failed")
+
+    def unexpected_compose(*args, **kwargs):
+        pytest.fail("attempted to compose a timeline from the previous run")
+
+    monkeypatch.setattr(runner, "run", crash)
+    monkeypatch.setattr(compose, "compose", unexpected_compose)
+    with pytest.raises(SystemExit) as code:
+        cli.main(["record", str(scenario_file), "--record-failures", "--skip-dry-run", "--out", str(tmp_path)])
+    assert code.value.code == 1
+
+
 def test_recording_with_until_is_refused(tmp_path, capsys):
     (tmp_path / "s.yaml").write_text(
         "name: x\ntabs: { app: { url: 'http://a.test/' } }\n"

@@ -3,9 +3,17 @@
 import base64
 import hashlib
 import html
+import json
+import re
 from pathlib import Path
 
+from tirai.export import outcome
+
 MANIFEST = "manifest.sha256"
+SHARE_HEADER = "# tirai-share-v1"
+MANIFEST_SIDECARS = {MANIFEST + suffix for suffix in (".sig", ".pub", ".tsr")}
+SHARE_REQUIRED = {"junit.xml", "suite.md"}
+SHARE_CASE = re.compile(r"case-[0-9]{3,}\.(?:html|mp4)\Z")
 EVIDENCE_GLOBS = [
     "final.mp4",
     "subtitles*.srt",
@@ -17,6 +25,22 @@ EVIDENCE_GLOBS = [
     "xray.json",
     "testrail.csv",
 ]
+
+
+def load_timeline(rec_dir, path=None):
+    """Return (path, timeline), preferring composed data from the same capture."""
+    rec_dir = Path(rec_dir)
+    raw, final = rec_dir / "timeline.json", rec_dir / "timeline.final.json"
+    if path is not None:
+        return path, json.loads(path.read_text(encoding="utf-8"))
+    if not raw.is_file():
+        return final, json.loads(final.read_text(encoding="utf-8"))
+    timeline = json.loads(raw.read_text(encoding="utf-8"))
+    if final.is_file():
+        composed = json.loads(final.read_text(encoding="utf-8"))
+        if timeline.get("capture_id") == composed.get("capture_id"):
+            return final, composed
+    return raw, timeline
 
 
 def _mmss(sec):
@@ -79,7 +103,7 @@ def _extra_html(tl):
     return "".join(parts)
 
 
-def write_html(rec_dir, tl, video_name):
+def write_html(rec_dir, tl, video_name, filename="report.html"):
     """Single self-contained file: screenshots are embedded, step times jump the video player."""
     rec_dir = Path(rec_dir)
     e = html.escape
@@ -102,13 +126,17 @@ def write_html(rec_dir, tl, video_name):
         if "final_start" in s:
             when = f'<a href="#" onclick="seek({s["final_start"]});return false">{_mmss(s["final_start"])}</a>'
         status = s["status"].upper()
+        capture = s.get("capture_id")
+        source = f'<div class="sub">Capture {e(capture)}</div>' if capture else ""
         rows.append(
-            f"<tr><td>{e(s['id'])}</td><td>{e(tl['tabs'][s['tab']]['label'])}</td>"
+            f"<tr><td>{e(s['id'])}{source}</td><td>{e(tl['tabs'][s['tab']]['label'])}</td>"
             f'<td>{e(s["title"])}<div class="sub">{e(s.get("subtitle", ""))}</div></td>'
             f'<td><span class="st {status.lower()}">{status}</span></td><td>{when}</td>'
             f"<td><ul>{checks}</ul></td><td>{img}</td></tr>"
         )
     passed = sum(s["status"] == "passed" for s in tl["steps"])
+    status = tl.get("outcome") or outcome(tl)
+    video = f'<video id="v" src="{e(video_name)}" controls></video>' if video_name else ""
     page = f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
 <title>{e(tl["scenario"])} — evidence</title>
 <style>
@@ -121,16 +149,17 @@ border-radius:4px}}ul{{margin:0;padding-left:18px}}li.ok{{color:#1a7f37}}li.fail
 .st.passed{{background:#1a7f37}}.st.failed,.st.error{{background:#d1242f}}
 </style></head><body>
 <h1>{e(tl["scenario"])}</h1>
-<div class="meta">Recorded {e(tl["created"])} · {passed}/{tl.get("total_steps", len(tl["steps"]))} steps passed ·
+<div class="meta">Recorded {e(tl["created"])} · {status.upper()} ·
+{passed}/{tl.get("total_steps", len(tl["steps"]))} steps passed ·
 integrity: <code>{MANIFEST}</code> (check with <code>tirai verify</code>)</div>
-<video id="v" src="{e(video_name)}" controls></video>
+{video}
 <table><tr><th>Step</th><th>Tab</th><th>Title</th><th>Status</th><th>Video</th><th>Checks</th><th>Screenshot</th></tr>
 {"".join(rows)}</table>
 {_extra_html(tl)}
 <script>function seek(t){{const v=document.getElementById('v');v.currentTime=t;v.play();}}</script>
 </body></html>
 """
-    out = rec_dir / "report.html"
+    out = rec_dir / filename
     out.write_text(page, encoding="utf-8")
     return out
 
@@ -191,29 +220,77 @@ def _sha256(path):
     return h.hexdigest()
 
 
-def write_manifest(rec_dir):
+def write_manifest(rec_dir, *, shared=False):
     rec_dir = Path(rec_dir)
-    files = sorted({p for g in EVIDENCE_GLOBS for p in rec_dir.glob(g) if p.is_file() and p.name != MANIFEST})
-    lines = [f"{_sha256(p)}  {p.name}" for p in files]
     out = rec_dir / MANIFEST
+    if not shared and is_share_bundle(rec_dir):
+        raise ValueError("the share bundle is immutable; work in the local recording folder")
+    if shared:
+        files = sorted(p for p in rec_dir.iterdir() if p.name not in ({MANIFEST} | MANIFEST_SIDECARS))
+    else:
+        files = sorted({p for g in EVIDENCE_GLOBS for p in rec_dir.glob(g) if p.is_file() and p.name != MANIFEST})
+    lines = [SHARE_HEADER] if shared else []
+    lines.extend(f"{_sha256(p)}  {p.name}" for p in files)
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     return out
 
 
-def verify(rec_dir):
+def is_share_bundle(rec_dir):
+    manifest = Path(rec_dir) / MANIFEST
+    if not manifest.is_file():
+        return False
+    with manifest.open("rb") as f:
+        return f.readline(len(SHARE_HEADER) + 2).rstrip(b"\r\n") == SHARE_HEADER.encode()
+
+
+def verify(rec_dir, *, strict=False):
     """Return a list of problems; empty means every file still matches the manifest."""
     rec_dir = Path(rec_dir)
     manifest = rec_dir / MANIFEST
-    if not manifest.is_file():
+    if not manifest.is_file() or manifest.is_symlink():
         return [f"{MANIFEST} not found in {rec_dir}"]
     problems = []
-    for line in manifest.read_text(encoding="utf-8").splitlines():
+    try:
+        lines = manifest.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return [f"cannot read {MANIFEST}"]
+    shared = bool(lines and lines[0] == SHARE_HEADER)
+    if strict and not shared:
+        return ["expected a share bundle manifest"]
+    entries = {}
+    for num, line in enumerate(lines[1:] if shared else lines, 2 if shared else 1):
         if not line.strip():
             continue
-        digest, name = line.split("  ", 1)
+        digest, _, name = line.partition("  ")
+        safe_name = name and not any(c in name for c in "/\\:\x00") and name not in {".", "..", MANIFEST}
+        if not re.fullmatch(r"[a-fA-F0-9]{64}", digest) or not safe_name or name in MANIFEST_SIDECARS:
+            problems.append(f"invalid manifest entry on line {num}")
+            continue
+        if name.casefold() in entries:
+            problems.append(f"duplicate manifest entry on line {num}")
+            continue
+        entries[name.casefold()] = name
         path = rec_dir / name
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             problems.append(f"missing: {name}")
-        elif _sha256(path) != digest:
+        elif _sha256(path) != digest.lower():
             problems.append(f"modified: {name}")
+    if shared:
+        names = set(entries.values())
+        for required in sorted(SHARE_REQUIRED - names):
+            problems.append(f"missing manifest entry: {required}")
+        for name in sorted(names - SHARE_REQUIRED):
+            if not SHARE_CASE.fullmatch(name):
+                problems.append(f"unexpected manifest entry: {name}")
+            elif name.endswith(".mp4") and name.removesuffix(".mp4") + ".html" not in names:
+                problems.append(f"video has no report: {name}")
+        for path in sorted(rec_dir.iterdir()):
+            if path.name == MANIFEST:
+                continue
+            if (
+                path.is_symlink()
+                or not path.is_file()
+                or (path.name not in names and path.name not in MANIFEST_SIDECARS)
+            ):
+                problems.append(f"unlisted: {path.name}")
     return problems

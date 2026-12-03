@@ -233,7 +233,7 @@ Anything else: `tirai install-skill --dest <dir>`. See [agents](docs/agents.md).
 | `tirai validate <file>` | Check structure, required environment variables, steps that write data and read-only DSNs |
 | `tirai run <file> --dry-run \| --record` | Execute steps, optionally recording; a dry-run stops before `writes:` steps unless `--allow-writes` (`--until`, `--keep-session` + `--from-step`, `--fresh`) |
 | `tirai record <file>` | Dry-run, record and compose in one go (`--record-failures`: keep going and record bug evidence; `--from-step S7 --session …`: re-record the tail and splice it in) |
-| `tirai verify [dir]` | Check an evidence folder against its `manifest.sha256` |
+| `tirai verify [dir]` | Check a manifest. Share bundles also reject unlisted files. `--strict` requires a share bundle. |
 | `tirai compose <timeline.json>` | Rebuild the video and report from a recorded timeline |
 | `tirai inspect <file\|url>` | List every step's page elements with unique locators and write a ready `targets:` block (use as `@name`) |
 | `tirai capture <url>` | Click a flow once in the browser; get a scenario (`from-trace` converts a bsk trace) |
@@ -245,14 +245,14 @@ Anything else: `tirai install-skill --dest <dir>`. See [agents](docs/agents.md).
 | `tirai sign <dir> --key <ssh key> [--tsa]` | Sign `manifest.sha256` (`ssh-keygen -Y`), optional RFC 3161 timestamp; `verify --pubkey` checks it |
 | `tirai scan-pii <dir> [--fix]` | OCR the final video for PII (incl. canvas text) and optionally pixelate hits |
 | `tirai index <dirs…> -o index.html` | One filterable HTML page for many evidence runs |
-| `tirai suite <files\|dirs…> [-j N]` | Run many scenarios (one process each, `--parallel` with agent-browser): `suite.md`, one `junit.xml`, `index.html` |
+| `tirai suite <files\|dirs…> [-j N]` | Run scenarios in separate processes and fresh directories. `--share-dir <new-dir>` creates a separate handoff bundle. |
 | `tirai diff <old> <new>` | Compare each step's screenshot between two runs; `diff.html` shows old \| new \| changes (`pip install tirai[diff]`) |
 | `tirai compose … --voice` | Add spoken subtitles (say / SAPI / espeak-ng / custom) |
 
 ## In CI (GitHub Actions)
 
-The repository is also a GitHub Action: it installs TIRAI, ffmpeg and agent-browser, runs `tirai suite` headless,
-writes the summary to the job page and uploads the evidence folder as an artifact.
+The GitHub Action runs `tirai suite` headless and uploads a share bundle with HTML and JUnit reports.
+The local `out` folder contains diagnostic data, including raw recordings, screenshots and logs.
 
 ```yaml
 - uses: actions/checkout@v4
@@ -267,17 +267,24 @@ writes the summary to the job page and uploads the evidence folder as an artifac
     APP_PASSWORD: ${{ secrets.APP_PASSWORD }}
 ```
 
-Outputs: `exit-code`. Inputs: `out` (default `evidence/suite`), `artifact-name`, `fail-on-error` (default `true`,
-applied after the upload), `python-version`. TIRAI's own CI runs `examples/ci/smoke.yaml` through this action.
+Set `share-video: 'true'` to include final videos. TIRAI removes audio and checks sampled frames with OCR before
+publishing the bundle. OCR can miss sensitive content. Review the video and use test data when sharing outside
+your team. Verify the downloaded directory with `tirai verify <dir> --strict`. If signed, add `--pubkey <trusted-key>`
+to verify who signed it. Set `TIRAI_SIGN_KEY` in the Action environment to sign the share bundle.
+
+The action outputs `exit-code`. Inputs also include `out` (default `evidence/suite`), `artifact-name`,
+`fail-on-error` (default `true`, applied after the upload), and `python-version`. TIRAI's own CI runs
+`examples/ci/smoke.yaml` through this action.
 
 ## Security
 
-- **Secrets** are referenced as `${ENV_VAR}` (shell or a git-ignored `.env`) and never written to timelines, reports or video metadata.
+- **Secrets** belong in `${ENV_VAR}` (shell or a git-ignored `.env`). Keep them out of step titles, subtitles,
+  assertion output, and saved values because local evidence can contain those fields.
 - **Database access is read-only**: use a read-only user for both DBX and `expect: db`; `tirai validate` warns when a DSN can write.
 - **Shared test data**: steps marked `writes:` don't run in a dry-run unless `--allow-writes`; `cleanup:`, `{{run_id}}` and `databases.<name>.reset/snapshot/restore` hooks keep re-runs from duplicating data, `record --from-step` resumes from a browser checkpoint instead of running the earlier steps again, and the report lists what was written.
 - **`tirai init`** adds `**/.env` and `evidence/` to `.gitignore`.
-- **Blur is instant**: masks render before the next frame, so sensitive values never appear in the recording.
-- **Automatic PII masking** (`privacy:`): emails, phones, cards, tokens and custom patterns are covered on every page; `privacy.ocr` / `tirai scan-pii` OCR the final video to catch text drawn on canvas (DBX grids, desktop apps).
+- **PII masking** (`privacy:`) covers configured patterns and selectors in the DOM. Use `privacy.ocr` or
+  `tirai scan-pii` to check sampled video frames for text drawn on canvas or in desktop apps.
 - **Tamper evidence**: `tirai sign` signs `manifest.sha256` with an SSH key (optional RFC 3161 timestamp); `tirai verify --pubkey` rejects edited files, regenerated manifests and the wrong key.
 - **Downloads are pinned**: `tirai setup` checks SHA-256 for agent-browser, agent-desktop, DBX web and ffmpeg.
 - **Browser profile**: agent-browser uses its own Chrome for Testing profile; BrowserSkill drives your real browser, so use a dedicated profile or Agent Window.

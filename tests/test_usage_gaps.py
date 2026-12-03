@@ -140,6 +140,19 @@ def test_until_stops_after_the_step_family(fake, tmp_path):
     assert cli._summary(tl) == 0
 
 
+def test_cleanup_failure_counts_in_exit_code_and_junit(capsys):
+    from xml.etree import ElementTree as ET
+
+    from tirai import export
+
+    tl = {"scenario": "cleanup failed", "steps": [], "total_steps": 0,
+          "cleanup": [{"id": "C1", "status": "failed", "error": "data still exists"}]}  # fmt: skip
+    assert cli._summary(tl) == 1
+    assert "cleanup C1 failed" in capsys.readouterr().out
+    xml = ET.fromstring(export.junit(tl, video=None))
+    assert xml.get("errors") == "1" and xml.find("testcase").get("name") == "cleanup C1"
+
+
 def test_failed_inline_expect_halts_the_step(fake, tmp_path):
     fake["proto"] = FakeDriver(ok=False)
     sc = scenario()

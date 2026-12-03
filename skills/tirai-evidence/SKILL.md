@@ -179,6 +179,10 @@ Desktop apps: use a tab with `app:` (see docs/scenario-format.md, "Desktop apps"
 Give the user `final.mp4`, `report.html` (or `report.xlsx`) and `manifest.sha256`; `tirai verify` proves the files are unchanged. Check a few frames first
 (`ffmpeg -ss <t> -i final.mp4 -frames:v 1 frame.png`) to confirm annotations and subtitles are visible.
 
+For sharing suite evidence, use `tirai suite <files> --share-dir <new-dir>`. The bundle contains HTML and JUnit
+reports with authored labels and step statuses. Add `--share-video` to include silent final videos after an OCR
+check, and review the video before external sharing. Verify the bundle with `tirai verify <new-dir> --strict`.
+
 ## Ad-hoc annotation (outside a scenario)
 
 `tirai annotate-js` prints the path of `annotate.js`. Inject it with

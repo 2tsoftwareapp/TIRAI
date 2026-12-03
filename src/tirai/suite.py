@@ -8,6 +8,7 @@ Each scenario gets its own process, so agent-browser sessions (named after the p
 import json
 import subprocess
 import sys
+import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -64,8 +65,11 @@ def tirai_cmd():
     return [sys.executable] if getattr(sys, "frozen", False) else [sys.executable, "-m", "tirai"]
 
 
-def timeline_of(run_dir):
-    for rel in ("record/timeline.final.json", "record/timeline.json", "dry-run/timeline.json"):
+def timeline_of(run_dir, *, composed):
+    candidates = ["record/timeline.json", "dry-run/timeline.json"]
+    if composed:
+        candidates.insert(0, "record/timeline.final.json")
+    for rel in candidates:
         f = Path(run_dir) / rel
         if f.is_file():
             return f
@@ -73,25 +77,38 @@ def timeline_of(run_dir):
 
 
 def run_one(scenario, run_dir, record, extra):
-    run_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        run_dir.mkdir()
+    except FileExistsError:
+        run_dir = Path(tempfile.mkdtemp(prefix=f"{run_dir.name}-", dir=run_dir.parent))
     cmd = [*tirai_cmd(), *(["record"] if record else ["run", "--dry-run"]), str(scenario), "--out", str(run_dir)]
     t0 = time.monotonic()
     with open(run_dir / "suite.log", "w", encoding="utf-8") as log:
         code = subprocess.run([*cmd, *extra], stdout=log, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL).returncode
     res = {"scenario": str(scenario), "dir": run_dir.name, "exit": code, "seconds": round(time.monotonic() - t0, 1)}
-    tl_file = timeline_of(run_dir)
+    tl_file = timeline_of(run_dir, composed=code in (0, 1))
+    status = "error"
     if tl_file:
-        tl = json.loads(tl_file.read_text(encoding="utf-8"))
+        try:
+            tl = json.loads(tl_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as e:
+            res["error"] = f"cannot read timeline: {e}"
+            tl_file = None
+    if tl_file:
         res["name"] = tl["scenario"]
         res["timeline"] = str(tl_file.relative_to(run_dir.parent))
         res["passed"] = sum(s["status"] == "passed" for s in tl["steps"])
         res["total"] = tl.get("total_steps", len(tl["steps"]))
-        if (tl_file.parent / "final.mp4").is_file():
+        if tl_file.name == "timeline.final.json" and (tl_file.parent / "final.mp4").is_file():
             res["video"] = str((tl_file.parent / "final.mp4").relative_to(run_dir.parent))
-    else:
+        status = export.outcome(tl)
+    known_failure = tl_file and any(s["status"] != "passed" for s in (*tl["steps"], *tl.get("cleanup", [])))
+    tool_error = code not in (0, 1) or (code == 1 or status == "error") and not known_failure
+    if not tl_file or tool_error:
         tail = (run_dir / "suite.log").read_text(encoding="utf-8", errors="replace").strip().splitlines()[-5:]
-        res["error"] = " | ".join(tail) or f"exit {code}"
-    res["status"] = "passed" if code == 0 and tl_file and res["passed"] == res["total"] else "failed"
+        res.setdefault("error", " | ".join(tail) or f"no complete result (exit {code})")
+        status = "error"
+    res["status"] = status
     return res
 
 
@@ -99,14 +116,9 @@ def junit(results, out):
     """One <testsuite> per scenario; a scenario that never wrote a timeline becomes one errored testcase."""
     root = ET.Element("testsuites", name="tirai suite")
     for r in results:
-        tl_file = out / r["timeline"] if r.get("timeline") else None
-        if tl_file:
-            tl = json.loads(tl_file.read_text(encoding="utf-8"))
-            root.append(ET.fromstring(export.junit(tl, video=r.get("video", "final.mp4")).split("\n", 1)[1]))
-            continue
-        suite = ET.SubElement(root, "testsuite", name=r["scenario"], tests="1", failures="0", errors="1")
-        case = ET.SubElement(suite, "testcase", classname=r["scenario"], name="run", time=str(r["seconds"]))
-        ET.SubElement(case, "error", message=r["error"][:300]).text = f"see {r['dir']}/suite.log"
+        tl = read_timeline(out, r)
+        error = r.get("error")
+        root.append(export.junit_suite(tl, video=r.get("video"), run_error=error and error[:300]))
     ET.indent(root)
     return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, encoding="unicode") + "\n"
 
@@ -121,9 +133,15 @@ def markdown(results):
     ]
     for r in results:
         steps = f"{r['passed']}/{r['total']}" if "total" in r else "-"
-        mark = "PASS" if r["status"] == "passed" else "FAIL"
+        mark = {"passed": "PASS", "failed": "FAIL", "error": "ERROR", "partial": "PARTIAL"}[r["status"]]
         lines.append(f"| {r.get('name', r['scenario'])} | {mark} | {steps} | {r['seconds']}s | `{r['dir']}/` |")
     return "\n".join(lines) + "\n"
+
+
+def read_timeline(out, result):
+    if result.get("timeline"):
+        return json.loads((out / result["timeline"]).read_text(encoding="utf-8"))
+    return {"scenario": result["scenario"], "steps": []}
 
 
 def db_hook_users(files):
@@ -164,7 +182,5 @@ def run(paths, out, record=True, parallel=1, extra=(), on_done=None):
     (out / "suite.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
     (out / "suite.md").write_text(markdown(results), encoding="utf-8")
     (out / "junit.xml").write_text(junit(results, out), encoding="utf-8")
-    runs = [str((out / r["timeline"]).parent) for r in results if r.get("timeline")]
-    if runs:
-        index.write(runs, str(out / "index.html"))  # the final run of each scenario, not its dry-run too
+    index.write_runs([index.suite_info(out, result) for result in results], out / "index.html")
     return results

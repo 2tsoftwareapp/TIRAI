@@ -124,6 +124,8 @@ def cmd_validate(args):
 
 
 def _summary(tl):
+    from tirai.export import outcome
+
     steps = tl["steps"]
     failed = [s["id"] for s in steps if s["status"] != "passed"]
     print(f"\n{len(steps) - len(failed)}/{tl['total_steps']} steps passed" + (f"; failing: {failed}" if failed else ""))
@@ -139,13 +141,14 @@ def _summary(tl):
     for c in tl.get("cleanup") or []:
         if c["status"] != "passed":
             print(f"cleanup {c['id']} {c['status']}: {c.get('error') or 'expectation failed'}")
-    return 1 if failed or (len(steps) < tl["total_steps"] and not stop) else 0
+    return int(outcome(tl) in {"failed", "error"})
 
 
 def cmd_run(args):
     from tirai import runner
     from tirai.scenario import ScenarioError, load
 
+    args.timeline = None
     load_env(args)
     try:
         sc = load(args.scenario)
@@ -184,7 +187,8 @@ def cmd_run(args):
     except KeyboardInterrupt:
         print("interrupted")
         return 130
-    print(f"timeline: {out / 'timeline.json'}")
+    args.timeline = out / "timeline.json"
+    print(f"timeline: {args.timeline}")
     return _summary(tl)
 
 
@@ -247,30 +251,37 @@ def cmd_record(args):
     args.keep_session = keep
     args.from_step = from_step
     failed = cmd_run(args)
-    if failed and not args.record_failures:
-        return 1
-    args.timeline = str(Path(args.out) / "record" / "timeline.json")
-    return cmd_compose(args) or failed
+    if failed and (not args.record_failures or not args.timeline):
+        return failed
+    try:
+        return cmd_compose(args) or failed
+    except (OSError, RuntimeError, ValueError) as e:
+        if os.environ.get("TIRAI_DEBUG"):
+            raise
+        print(f"compose failed: {e}", file=sys.stderr)
+        return 2
 
 
 def cmd_export(args):
-    import json
-
     from tirai import export, report
 
     rec = Path(args.dir)
-    tl_path = rec / "timeline.final.json" if (rec / "timeline.final.json").is_file() else rec / "timeline.json"
-    if not tl_path.is_file():
+    try:
+        tl_path, tl = report.load_timeline(rec)
+    except FileNotFoundError:
         print(f"no timeline in {rec}; run `tirai record` first")
         return 1
-    tl = json.loads(tl_path.read_text(encoding="utf-8"))
+    if tl_path.name == "timeline.json" and (rec / "timeline.final.json").is_file():
+        print("the composed evidence is from a different capture; run `tirai compose` on the current timeline first")
+        return 1
     formats = [f for item in args.format for f in item.split(",") if f] or list(export.FORMATS)
     unknown = set(formats) - set(export.FORMATS)
     if unknown:
         print(f"unknown format(s): {', '.join(sorted(unknown))} (use {', '.join(export.FORMATS)})")
         return 2
+    video = "final.mp4" if (rec / "final.mp4").is_file() else None
     for path in export.write(
-        rec, tl, formats, test_key=args.test_key, project_key=args.project_key, case_id=args.case_id
+        rec, tl, formats, video=video, test_key=args.test_key, project_key=args.project_key, case_id=args.case_id
     ):
         print(f"wrote {path}")
     if (rec / report.MANIFEST).is_file():
@@ -304,6 +315,9 @@ def cmd_scan_pii(args):
     rec = Path(args.dir)
     video = rec / "final.mp4" if rec.is_dir() else rec
     rec = video.parent
+    if args.fix and report.is_share_bundle(rec):
+        print("the share bundle is immutable; redact the local recording and regenerate the bundle")
+        return 2
     tl_file = rec / "timeline.final.json"
     priv = json.loads(tl_file.read_text(encoding="utf-8")).get("privacy", {}) if tl_file.is_file() else {}
     mask = [m for item in args.rules for m in item.split(",") if m] or priv.get("mask")
@@ -334,6 +348,12 @@ def cmd_suite(args):
     if args.parallel > 1 and driver == "bsk":
         print("--parallel needs agent-browser: BrowserSkill drives your one real browser, so runs would collide")
         return 2
+    if args.share_video and not args.share_dir:
+        print("--share-video needs --share-dir")
+        return 2
+    if args.share_dir and os.path.lexists(args.share_dir):
+        print("--share-dir must be a new directory")
+        return 2
     extra = [*(["--driver", args.driver] if args.driver else []), *(["--headed"] if args.headed else [])]
     extra += ["--fresh"] if args.fresh else []
     extra += ["--record-failures"] if args.record_failures and not args.dry_run else []
@@ -354,6 +374,10 @@ def cmd_suite(args):
     ok = sum(r["status"] == "passed" for r in results)
     out = Path(args.out)
     print(f"\n{ok}/{len(results)} scenarios passed; summary: {out / 'suite.md'}, junit: {out / 'junit.xml'}")
+    if args.share_dir:
+        from tirai import share
+
+        share.write(out, results, args.share_dir, include_video=args.share_video)
     return 0 if ok == len(results) else 1
 
 
@@ -385,15 +409,16 @@ def cmd_verify(args):
     from tirai import report, sign
 
     args.dir = args.out or args.dir
-    problems = report.verify(args.dir)
+    problems = report.verify(args.dir, strict=args.strict)
     notes = []
     try:
-        for check in (
-            sign.verify_signature(args.dir, args.pubkey, args.allowed_signers, args.identity),
-            sign.verify_timestamp(args.dir, args.tsa_ca),
-        ):
-            problems += check[0]
-            notes += check[1]
+        if not problems:
+            for check in (
+                sign.verify_signature(args.dir, args.pubkey, args.allowed_signers, args.identity),
+                sign.verify_timestamp(args.dir, args.tsa_ca),
+            ):
+                problems += check[0]
+                notes += check[1]
     except sign.SignError as e:
         problems.append(str(e))
     for p in problems:
@@ -747,6 +772,8 @@ def build_parser():
     s.add_argument("--headed", action="store_true", help="show the agent-browser windows")
     s.add_argument("--fresh", action="store_true", help="clear cookies and storage before each scenario's tab setup")
     s.add_argument("--record-failures", action="store_true", help="record and compose scenarios that fail too")
+    s.add_argument("--share-dir", help="write a separate share bundle to this new directory")
+    s.add_argument("--share-video", action="store_true", help="include final videos after an OCR privacy check")
     s.set_defaults(fn=cmd_suite)
 
     s = sub.add_parser("diff", help="compare the per-step screenshots of two runs (visual regression)")
@@ -799,6 +826,7 @@ def build_parser():
     s = sub.add_parser("verify", help="check an evidence folder against its manifest.sha256 (and signature)")
     s.add_argument("dir", nargs="?", default="evidence/record")
     s.add_argument("--out", help="same as DIR (the --out folder used with run/record)")
+    s.add_argument("--strict", action="store_true", help="require a share bundle and reject unlisted files")
     s.add_argument("--pubkey", help="trusted SSH public key the manifest must be signed with")
     s.add_argument("--allowed-signers", help="ssh allowed_signers file (with --identity)")
     s.add_argument("--identity", default="tirai", help="signer identity in the allowed_signers file")

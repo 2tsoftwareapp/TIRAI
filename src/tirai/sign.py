@@ -56,6 +56,7 @@ def sign(rec_dir, key, tsa=None):
     p = run_text([_tool("ssh-keygen"), "-Y", "sign", "-q", "-f", str(key), "-n", NAMESPACE, str(manifest)], timeout=60)
     if p.returncode:
         raise SignError(f"ssh-keygen sign failed: {(p.stderr or p.stdout).strip()}")
+    (rec_dir / TSR).unlink(missing_ok=True)
     (rec_dir / PUB).write_text(_pubkey_for(key) + "\n", encoding="utf-8")
     out = [rec_dir / SIG, rec_dir / PUB]
     if tsa:

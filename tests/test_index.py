@@ -22,3 +22,15 @@ def test_index_lists_runs_newest_first_with_integrity(tmp_path):
     assert runs[1]["integrity"] == "modified"
     page = out.read_text()
     assert 'href="ev/a/record/report.html"' in page and "1 passed" in page
+
+
+def test_index_omits_composed_files_from_previous_capture(tmp_path):
+    run(tmp_path / "record", "passed", "2026-01-01 10:00:00")
+    directory = tmp_path / "record"
+    (directory / "final.mp4").write_bytes(b"previous capture")
+    current = json.loads((directory / "timeline.json").read_text())
+    current["capture_id"] = "a" * 32
+    current["steps"][0]["status"] = "failed"
+    (directory / "timeline.json").write_text(json.dumps(current))
+    info = index.run_info(directory)
+    assert info["status"] == "failed" and not info["files"] and not info["video"]

@@ -11,6 +11,7 @@ import secrets
 import shutil
 import subprocess
 import time
+import uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -148,6 +149,7 @@ class Runner:
         self.vars = dict(resume_vars or {})
         self.resumed = dict(resume_vars or {})
         self.run_id = self.vars.setdefault("run_id", new_run_id())
+        self.capture_id = uuid.uuid4().hex if record else None
         self.checkpoint = None  # {"state": path, "urls": {tab: url}}: resume a recording without a prepared session
         self.snapshots = {}  # step id -> snapshot name taken before that write step
         self.targets = scenario.get("_targets") or tg.normalize(scenario.get("targets"))
@@ -371,7 +373,8 @@ class Runner:
             self.pause(0.6)
             self.seg["duration"] = round(time.monotonic() - self.seg["t0"], 3)
             self.b.video_stop(self.seg["recording"], str(self.out / self.seg["file"]))
-            self.segments.append({k: self.seg[k] for k in ("tab", "file", "duration")})
+            segment = {k: self.seg[k] for k in ("tab", "file", "duration")}
+            self.segments.append({**segment, "capture_id": self.capture_id})
         self.seg = None
 
     def now(self):
@@ -1389,6 +1392,7 @@ class Runner:
                 **({"voice": step["voice"]} if step.get("voice") is not None else {}),
                 "tab": tab,
                 "segment": self.seg.get("file"),
+                **({"capture_id": self.capture_id} if self.record else {}),
                 "start": self.now(),
                 "checks": [],
             }
@@ -1671,7 +1675,10 @@ def splice(out, old, kept, timeline, from_step):
     timeline["segments"] = [seg for seg in old.get("segments", []) if seg["file"] in used] + timeline["segments"]
     timeline["steps"] = kept + timeline["steps"]
     timeline["total_steps"] = old.get("total_steps", timeline["total_steps"])
-    timeline["spliced"] = [*old.get("spliced", []), {"from_step": from_step, "at": timeline["created"]}]
+    attempt = {"from_step": from_step, "at": timeline["created"]}
+    if timeline.get("capture_id"):
+        attempt["capture_id"] = timeline["capture_id"]
+    timeline["spliced"] = [*old.get("spliced", []), attempt]
     redone = ", ".join(x["from_step"] for x in timeline["spliced"])
     timeline["meta"] = {**timeline.get("meta", {}), "re-recorded from": redone}
     return timeline
@@ -1777,6 +1784,7 @@ def run(
         "created": time.strftime("%Y-%m-%d %H:%M:%S"),
         "driver": r.b.name,
         "run_id": r.run_id,
+        **({"capture_id": r.capture_id} if r.capture_id else {}),
         **({"privacy": _privacy_summary(r.privacy_config())} if scenario.get("privacy") else {}),
         "tabs": {k: {"label": v.get("label", k)} for k, v in scenario["tabs"].items()},
         "segments": r.segments,

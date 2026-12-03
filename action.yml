@@ -21,8 +21,11 @@ inputs:
     description: Python used to run TIRAI.
     default: "3.12"
   artifact-name:
-    description: Name of the uploaded artifact (empty to skip the upload).
+    description: Name of the share bundle artifact (empty to skip the upload).
     default: tirai-evidence
+  share-video:
+    description: Include silent final videos if the OCR privacy check passes.
+    default: "false"
   fail-on-error:
     description: Fail the job when a scenario fails (the evidence is uploaded first).
     default: "true"
@@ -67,22 +70,39 @@ runs:
         SCENARIOS: ${{ inputs.scenarios }}
         OUT: ${{ inputs.out }}
         ARGS: ${{ inputs.args }}
+        ARTIFACT: ${{ inputs.artifact-name }}
+        SHARE_VIDEO: ${{ inputs.share-video }}
       run: |
-        set +e
+        share_args=()
+        if [ -n "$ARTIFACT" ]; then
+          stage=$(python -c 'import tempfile; from pathlib import Path; print(Path(tempfile.mkdtemp(prefix="tirai-share-")).as_posix())')
+          share_args+=(--share-dir "$stage/bundle")
+          if [ "$SHARE_VIDEO" = true ]; then
+            tirai setup --yes --only ocr
+            share_args+=(--share-video)
+          fi
+        fi
+        code=0
+        mkdir -p "$OUT"
+        diagnostics=$(mktemp "$OUT/action-log.XXXXXXXX")
         # Word splitting on purpose: both inputs are space-separated lists.
-        tirai suite $SCENARIOS --out "$OUT" $ARGS
-        code=$?
+        tirai suite $SCENARIOS --out "$OUT" $ARGS "${share_args[@]}" >"$diagnostics" 2>&1 || code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
-        [ -f "$OUT/suite.md" ] && cat "$OUT/suite.md" >> "$GITHUB_STEP_SUMMARY"
-        exit 0
+        if [ -n "$ARTIFACT" ] && [ -f "$stage/bundle/manifest.sha256" ]; then
+          echo "share-dir=$stage/bundle" >> "$GITHUB_OUTPUT"
+          cat "$stage/bundle/suite.md" >> "$GITHUB_STEP_SUMMARY"
+        else
+          echo "TIRAI suite exit code: $code" >> "$GITHUB_STEP_SUMMARY"
+        fi
+        echo "TIRAI suite exited with $code. Diagnostic output is available in $diagnostics on the runner."
 
     - name: Upload evidence
-      if: inputs.artifact-name != ''
+      if: steps.suite.outputs.share-dir != ''
       uses: actions/upload-artifact@v4
       with:
         name: ${{ inputs.artifact-name }}
-        path: ${{ inputs.out }}
-        if-no-files-found: warn
+        path: ${{ steps.suite.outputs.share-dir }}
+        if-no-files-found: error
 
     - name: Fail on scenario failure
       if: inputs.fail-on-error == 'true' && steps.suite.outputs.exit-code != '0'

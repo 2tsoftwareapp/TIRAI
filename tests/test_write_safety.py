@@ -112,6 +112,9 @@ def test_recording_snapshots_write_steps_and_saves_checkpoints(tmp_path, home, m
     assert log.read_text() == f"reset ;snap {snap};restore {snap};snap {snap};"
     assert ("open_session", "http://a.test/orders") in d2.calls and any(c[0] == "state_load" for c in d2.calls)
     assert [s["id"] for s in tl2["steps"]] == ["S1", "S2"] and tl2["run_id"] == tl["run_id"]
+    assert tl2["capture_id"] != tl["capture_id"]
+    assert [step["capture_id"] for step in tl2["steps"]] == [tl["capture_id"], tl2["capture_id"]]
+    assert [segment["capture_id"] for segment in tl2["segments"]] == [tl["capture_id"], tl2["capture_id"]]
 
 
 def test_from_step_without_checkpoint_or_session_is_refused(tmp_path, home, monkeypatch):

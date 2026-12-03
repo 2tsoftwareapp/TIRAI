@@ -14,7 +14,8 @@ tirai run --record ──► driver recording per contiguous tab block ──►
 tirai compose ──► ffmpeg: cut steps, header bar, title card, concat, burn subtitles
       └──► final.mp4, subtitles.srt, report.md/.html/.xlsx, timeline.final.json, manifest.sha256
 
-tirai suite ──► one `tirai record` process per scenario (parallel with agent-browser) ──► suite.md, junit.xml, index.html
+tirai suite ──► one `tirai record` process and a fresh directory per scenario ──► suite.md, junit.xml, index.html
+      └──► --share-dir: separate share bundle with a strict manifest and optional OCR-checked video
 tirai diff  ──► step-*.png of two runs ──► diff.html, diff.json
 record --from-step ──► browser checkpoint (~/.tirai/checkpoints) + database restore hook ──► tail spliced into timeline.json
 ```
@@ -36,5 +37,9 @@ Design rules:
 - **No transactions around app writes**: the app commits on its own connections, so re-runs are made safe with
   `{{run_id}}`, `cleanup:`, database snapshot/restore hooks, and checkpoints that resume a recording without
   running the earlier steps again.
+- **Recording provenance**: `capture_id` identifies a single recording attempt, separately from the data namespace
+  `{{run_id}}`. Steps and segments kept during a splice retain their original capture ID when available.
+- **Result status**: suite summaries distinguish `passed`, `failed`, `error`, and `partial`. Cleanup failures and
+  tool errors appear as JUnit errors. An intentional dry-run stop remains usable as a recording preflight.
 
 The previous spec-to-test platform (TypeScript workspaces) is preserved on branch `archive/tirai-v1`.
