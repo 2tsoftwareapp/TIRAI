@@ -3,6 +3,7 @@
 import json
 import sys
 import textwrap
+from pathlib import Path
 from xml.etree import ElementTree as ET
 
 import pytest
@@ -115,7 +116,8 @@ def test_compose_error_has_a_junit_error_and_omits_unfinished_video(tmp_path, fa
     out = tmp_path / "out"
     (result,) = suite.run([path], out)
     assert result["status"] == "error" and result["passed"] == 1
-    assert result["timeline"].endswith("/timeline.json") and "video" not in result
+    assert Path(result["timeline"]) == Path(result["dir"], "record", "timeline.json")
+    assert "video" not in result
     node = ET.parse(out / "junit.xml").find(".//error")
     assert "compose failed" in node.get("message")
     assert "final.mp4" not in (out / "index.html").read_text()
